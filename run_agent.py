@@ -1097,6 +1097,40 @@ def _pool_may_recover_from_rate_limit(
     return len(pool.entries()) > 1
 
 
+def _resolve_memory_nudge_settings(mem_config: dict | None) -> tuple[int, int]:
+    """Return (turn_interval, seconds_interval) for built-in memory review.
+
+    ``memory.nudge_interval`` is the legacy turn-count cadence. The memory
+    deep-dive describes the autonomous review as periodic in wall-clock time,
+    so ``memory.nudge_interval_seconds`` defaults to 300 seconds while keeping
+    the turn cadence for compatibility. Set either value to 0 to disable that
+    trigger independently.
+    """
+    cfg = mem_config or {}
+
+    def _as_nonnegative_int(value: Any, default: int) -> int:
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return default
+        return max(parsed, 0)
+
+    turn_interval = _as_nonnegative_int(cfg.get("nudge_interval", 10), 10)
+    seconds_interval = _as_nonnegative_int(cfg.get("nudge_interval_seconds", 300), 300)
+    return turn_interval, seconds_interval
+
+
+def _should_fire_time_based_memory_nudge(
+    *, now: float, last_review_at: float, interval_seconds: int
+) -> bool:
+    """Return True when the wall-clock memory review cadence has elapsed."""
+    if interval_seconds <= 0:
+        return False
+    if last_review_at <= 0:
+        return True
+    return (now - last_review_at) >= interval_seconds
+
+
 def _qwen_portal_headers() -> dict:
     """Return default HTTP headers required by Qwen Portal API."""
     import platform as _plat
@@ -1995,6 +2029,8 @@ class AIAgent:
         self._memory_enabled = False
         self._user_profile_enabled = False
         self._memory_nudge_interval = 10
+        self._memory_nudge_interval_seconds = 300
+        self._last_memory_review_at = time.monotonic()
         self._turns_since_memory = 0
         self._iters_since_skill = 0
         if not skip_memory:
@@ -2002,7 +2038,10 @@ class AIAgent:
                 mem_config = _agent_cfg.get("memory", {})
                 self._memory_enabled = mem_config.get("memory_enabled", False)
                 self._user_profile_enabled = mem_config.get("user_profile_enabled", False)
-                self._memory_nudge_interval = int(mem_config.get("nudge_interval", 10))
+                (
+                    self._memory_nudge_interval,
+                    self._memory_nudge_interval_seconds,
+                ) = _resolve_memory_nudge_settings(mem_config)
                 if self._memory_enabled or self._user_profile_enabled:
                     from tools.memory_tool import MemoryStore
                     self._memory_store = MemoryStore(
@@ -11055,6 +11094,7 @@ class AIAgent:
             # Reset nudge counters
             if function_name == "memory":
                 self._turns_since_memory = 0
+                self._last_memory_review_at = time.monotonic()
             elif function_name == "skill_manage":
                 self._iters_since_skill = 0
 
@@ -11490,6 +11530,7 @@ class AIAgent:
             # Reset nudge counters when the relevant tool is actually used
             elif function_name == "memory":
                 self._turns_since_memory = 0
+                self._last_memory_review_at = time.monotonic()
             elif function_name == "skill_manage":
                 self._iters_since_skill = 0
 
@@ -12288,17 +12329,28 @@ class AIAgent:
         # Preserve the original user message (no nudge injection).
         original_user_message = persist_user_message if persist_user_message is not None else user_message
 
-        # Track memory nudge trigger (turn-based, checked here).
+        # Track memory nudge triggers. The legacy cadence is turn-based;
+        # memory.nudge_interval_seconds adds the wall-clock periodic review
+        # described in the memory system deep dive (default ~300s).
         # Skill trigger is checked AFTER the agent loop completes, based on
         # how many tool iterations THIS turn used.
         _should_review_memory = False
-        if (self._memory_nudge_interval > 0
-                and "memory" in self.valid_tool_names
-                and self._memory_store):
-            self._turns_since_memory += 1
-            if self._turns_since_memory >= self._memory_nudge_interval:
+        if ("memory" in self.valid_tool_names and self._memory_store):
+            if self._memory_nudge_interval > 0:
+                self._turns_since_memory += 1
+                if self._turns_since_memory >= self._memory_nudge_interval:
+                    _should_review_memory = True
+                    self._turns_since_memory = 0
+            _now_for_memory_nudge = time.monotonic()
+            if _should_fire_time_based_memory_nudge(
+                now=_now_for_memory_nudge,
+                last_review_at=getattr(self, "_last_memory_review_at", 0.0),
+                interval_seconds=getattr(self, "_memory_nudge_interval_seconds", 0),
+            ):
                 _should_review_memory = True
-                self._turns_since_memory = 0
+                self._last_memory_review_at = _now_for_memory_nudge
+            elif _should_review_memory:
+                self._last_memory_review_at = _now_for_memory_nudge
 
         # Add user message
         user_msg = {"role": "user", "content": user_message}

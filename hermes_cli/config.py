@@ -1130,9 +1130,15 @@ DEFAULT_CONFIG = {
         "user_profile_enabled": True,
         "memory_char_limit": 2200,   # ~800 tokens at 2.75 chars/token
         "user_char_limit": 1375,     # ~500 tokens at 2.75 chars/token
+        # Built-in memory review cadence. ``nudge_interval`` is the legacy
+        # turn-count trigger; ``nudge_interval_seconds`` is the wall-clock
+        # periodic trigger described in the three-tier memory workflow.
+        # Set either to 0 to disable that trigger independently.
+        "nudge_interval": 10,
+        "nudge_interval_seconds": 300,
         # External memory provider plugin (empty = built-in only).
-        # Set to a provider name to activate: "openviking", "mem0",
-        # "hindsight", "holographic", "retaindb", "byterover".
+        # Set to a provider name to activate: "honcho", "openviking", "mem0",
+        # "hindsight", "holographic", "retaindb", "byterover", "supermemory".
         # Only ONE external provider is allowed at a time.
         "provider": "",
     },
