@@ -362,6 +362,33 @@ def _get_custom_provider_config(pool_key: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _get_env_prefer_dotenv(key: str) -> str:
+    """Return a secret preferring ~/.hermes/.env over the parent process env.
+
+    Hermes treats its managed secrets file as the authoritative runtime source
+    so shell-exported leftovers do not silently override a deliberate key
+    rotation in ``~/.hermes/.env``.
+    """
+    val = load_env().get(key) or os.environ.get(key) or ""
+    return val.strip()
+
+
+def _resolve_custom_provider_api_key(cp_config: Dict[str, Any]) -> str:
+    """Resolve a custom-provider API key from key_env/api_key config.
+
+    ``custom_providers`` entries can store either an inline ``api_key`` or a
+    ``key_env`` indirection into ``~/.hermes/.env``. Prefer ``key_env`` when it
+    resolves so rotated secrets immediately refresh the credential pool instead
+    of leaving a stale stored token active.
+    """
+    key_env = str(cp_config.get("key_env") or "").strip()
+    if key_env:
+        env_val = _get_env_prefer_dotenv(key_env)
+        if env_val:
+            return env_val
+    return str(cp_config.get("api_key") or "").strip()
+
+
 def get_pool_strategy(provider: str) -> str:
     """Return the configured selection strategy for a provider."""
     config = _load_config_safe()
@@ -1693,10 +1720,10 @@ def _seed_custom_pool(pool_key: str, entries: List[PooledCredential]) -> Tuple[b
         def _is_suppressed(_p, _s):  # type: ignore[misc]
             return False
 
-    # Seed from the custom_providers config entry's api_key field
+    # Seed from the custom_providers config entry's key_env/api_key fields
     cp_config = _get_custom_provider_config(pool_key)
     if cp_config:
-        api_key = str(cp_config.get("api_key") or "").strip()
+        api_key = _resolve_custom_provider_api_key(cp_config)
         base_url = str(cp_config.get("base_url") or "").strip().rstrip("/")
         name = str(cp_config.get("name") or "").strip()
         if api_key:

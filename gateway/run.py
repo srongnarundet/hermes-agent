@@ -7820,14 +7820,54 @@ class GatewayRunner:
             # text, so we fire a separate trailing send below.
             _footer_line = ""
             try:
-                from gateway.runtime_footer import build_footer_line as _bfl
+                from gateway.runtime_footer import (
+                    build_footer_line as _bfl,
+                    resolve_footer_config as _rfc,
+                    resolve_footer_runtime as _rfr,
+                )
+                _footer_cfg = _load_gateway_config()
+                _footer_platform = _platform_config_key(source.platform)
+                _footer_resolved = _rfc(_footer_cfg, _footer_platform)
+                _footer_fields = _footer_resolved.get("fields") or []
+                _footer_usage = None
+                _footer_session_override = None
+                try:
+                    _footer_session_override = self._session_model_overrides.get(session_key) or None
+                except Exception:
+                    _footer_session_override = None
+                _footer_runtime = _rfr(
+                    agent_result=agent_result,
+                    session_override=_footer_session_override,
+                    user_config=_footer_cfg,
+                )
+                _footer_provider = _footer_runtime.get("provider")
+                if _footer_resolved.get("enabled") and "account_usage" in _footer_fields:
+                    try:
+                        from agent.account_usage import fetch_account_usage as _fau
+                        _footer_usage = _fau(
+                            _footer_provider,
+                            base_url=_footer_runtime.get("base_url"),
+                            api_key=_footer_runtime.get("api_key"),
+                        )
+                    except Exception as _usage_err:
+                        logger.debug("runtime_footer account usage fetch failed: %s", _usage_err)
+                _comp_thresh = None
+                try:
+                    _comp_cfg = (_footer_cfg or {}).get("compression") or {}
+                    if _comp_cfg.get("enabled", True):
+                        _comp_thresh = _comp_cfg.get("threshold")
+                except Exception:
+                    pass
                 _footer_line = _bfl(
-                    user_config=_load_gateway_config(),
-                    platform_key=_platform_config_key(source.platform),
-                    model=agent_result.get("model"),
+                    user_config=_footer_cfg,
+                    platform_key=_footer_platform,
+                    model=_footer_runtime.get("model"),
+                    provider=_footer_provider,
                     context_tokens=agent_result.get("last_prompt_tokens", 0) or 0,
                     context_length=agent_result.get("context_length") or None,
                     cwd=os.environ.get("TERMINAL_CWD", ""),
+                    compression_threshold=_comp_thresh,
+                    account_usage=_footer_usage,
                 )
             except Exception as _footer_err:
                 logger.debug("runtime_footer build failed: %s", _footer_err)
@@ -8046,19 +8086,35 @@ class GatewayRunner:
                         )
                 # Streaming already delivered the body text, but the footer was
                 # intentionally held back (see the `not already_sent` gate above).
-                # Send it now as a small trailing message so Telegram/Discord/etc.
-                # still surface the runtime metadata on the final reply.
+                # Prefer editing the streamed final message so the footer sits
+                # directly under the response. Fall back to a trailing bubble if
+                # the adapter cannot edit that message.
                 if _footer_line:
+                    _footer_sent = False
                     try:
                         _foot_adapter = self.adapters.get(source.platform)
-                        if _foot_adapter:
-                            await _foot_adapter.send(
+                        _stream_mid = agent_result.get("_stream_message_id")
+                        if _foot_adapter and _stream_mid and response:
+                            _edited = await _foot_adapter.edit_message(
                                 source.chat_id,
-                                _footer_line,
-                                metadata=self._thread_metadata_for_source(source, self._reply_anchor_for_event(event)),
+                                str(_stream_mid),
+                                f"{response}\n\n{_footer_line}",
+                                finalize=True,
                             )
+                            _footer_sent = bool(getattr(_edited, "success", False))
                     except Exception as _e:
-                        logger.debug("trailing footer send failed: %s", _e)
+                        logger.debug("footer edit of streamed response failed: %s", _e)
+                    if not _footer_sent:
+                        try:
+                            _foot_adapter = self.adapters.get(source.platform)
+                            if _foot_adapter:
+                                await _foot_adapter.send(
+                                    source.chat_id,
+                                    _footer_line,
+                                    metadata=self._thread_metadata_for_source(source, self._reply_anchor_for_event(event)),
+                                )
+                        except Exception as _e:
+                            logger.debug("trailing footer send failed: %s", _e)
                 return None
 
             return response
@@ -16565,6 +16621,15 @@ class GatewayRunner:
                 )
             except Exception as _rpe:
                 logger.debug("Post-delivery cleanup registration failed: %s", _rpe)
+
+        # If streaming delivered the visible final message, expose the message id
+        # to the outer send path so runtime footers can be appended by editing
+        # that same message instead of sending a detached footer bubble.
+        _sc = stream_consumer_holder[0]
+        if isinstance(response, dict) and _sc is not None:
+            _mid = getattr(_sc, "_message_id", None)
+            if _mid:
+                response["_stream_message_id"] = str(_mid)
 
         return response
 

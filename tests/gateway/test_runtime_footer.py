@@ -4,15 +4,17 @@ appended to final gateway replies."""
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 
 import pytest
-
+from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
 from gateway.runtime_footer import (
     _home_relative_cwd,
     _model_short,
     build_footer_line,
     format_runtime_footer,
     resolve_footer_config,
+    resolve_footer_runtime,
 )
 
 
@@ -62,12 +64,13 @@ def test_format_footer_all_fields(monkeypatch, tmp_path):
     (tmp_path / "projects" / "hermes").mkdir(parents=True)
     out = format_runtime_footer(
         model="openrouter/openai/gpt-5.4",
+        provider="openrouter",
         context_tokens=68000,
         context_length=100000,
         cwd=None,  # falls back to TERMINAL_CWD env var
-        fields=("model", "context_pct", "cwd"),
+        fields=("runtime", "context_meter", "cwd"),
     )
-    assert out == "gpt-5.4 · 68% · ~/projects/hermes"
+    assert out == "gpt-5.4 via openrouter · 68% (68K/100K) · ~/projects/hermes"
 
 
 def test_format_footer_skips_missing_context_length():
@@ -93,6 +96,56 @@ def test_format_footer_context_pct_clamped_to_100():
         fields=("context_pct",),
     )
     assert out == "100%"
+
+
+def test_format_footer_runtime_and_context_tokens_fields():
+    out = format_runtime_footer(
+        model="anthropic/claude-sonnet-4.6",
+        provider="kieai",
+        context_tokens=80_000,
+        context_length=200_000,
+        cwd="",
+        fields=("runtime", "context_tokens"),
+    )
+    assert out == "claude-sonnet-4.6 via kieai · 80K/200K"
+
+
+def test_format_footer_context_meter_combines_percent_and_tokens():
+    out = format_runtime_footer(
+        model="m",
+        context_tokens=80_000,
+        context_length=200_000,
+        cwd="",
+        fields=("context_meter",),
+    )
+    assert out == "40% (80K/200K)"
+
+
+def test_format_footer_account_usage_renders_as_second_line(monkeypatch):
+    import agent.account_usage as account_usage
+
+    now = datetime(2026, 5, 21, 9, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(account_usage, "_utc_now", lambda: now)
+    reset_at = datetime(2026, 5, 21, 13, 30, tzinfo=timezone.utc)
+    snapshot = AccountUsageSnapshot(
+        provider="openai-codex",
+        source="usage_api",
+        fetched_at=now,
+        windows=(AccountUsageWindow(label="Session", used_percent=29, reset_at=reset_at),),
+    )
+    out = format_runtime_footer(
+        model="openai/gpt-5.5",
+        context_tokens=81_200,
+        context_length=272_000,
+        cwd="",
+        compression_threshold=0.8,
+        fields=("model", "context_meter", "compaction", "account_usage"),
+        account_usage=snapshot,
+    )
+    assert out == (
+        "gpt-5.5 · 30% (81.2K/272K) · compact@80%\n"
+        "Session: 71% remaining (29% used) • resets in 4h 30m (2026-05-21 20:30 +07)"
+    )
 
 
 def test_format_footer_context_pct_never_negative():
@@ -203,6 +256,64 @@ def test_resolve_ignores_malformed_config():
 
 
 # ---------------------------------------------------------------------------
+# resolve_footer_runtime
+# ---------------------------------------------------------------------------
+
+def test_resolve_footer_runtime_prefers_agent_result_for_fallback_turn():
+    runtime = resolve_footer_runtime(
+        agent_result={
+            "model": "deepseek/deepseek-chat",
+            "provider": "openrouter",
+            "base_url": "https://openrouter.ai/api/v1",
+        },
+        session_override={
+            "model": "openai/gpt-5.5",
+            "provider": "openai-codex",
+            "base_url": "https://chatgpt.com/backend-api/codex",
+        },
+        user_config={"model": {"default": "openai/gpt-5.5", "provider": "openai-codex"}},
+    )
+
+    assert runtime["model"] == "deepseek/deepseek-chat"
+    assert runtime["provider"] == "openrouter"
+    assert runtime["base_url"] == "https://openrouter.ai/api/v1"
+
+
+def test_resolve_footer_runtime_uses_session_model_override_before_global_config():
+    runtime = resolve_footer_runtime(
+        agent_result={},
+        session_override={
+            "model": "deepseek-chat",
+            "provider": "deepseek",
+            "api_key": "sk-session",
+        },
+        user_config={"model": {"default": "openai/gpt-5.5", "provider": "openai-codex"}},
+    )
+
+    assert runtime["model"] == "deepseek-chat"
+    assert runtime["provider"] == "deepseek"
+    assert runtime["api_key"] == "sk-session"
+
+
+def test_resolve_footer_runtime_only_uses_config_as_last_fallback():
+    runtime = resolve_footer_runtime(
+        agent_result={},
+        session_override={},
+        user_config={
+            "model": {
+                "default": "openai/gpt-5.5",
+                "provider": "openai-codex",
+                "base_url": "https://chatgpt.com/backend-api/codex",
+            }
+        },
+    )
+
+    assert runtime["model"] == "openai/gpt-5.5"
+    assert runtime["provider"] == "openai-codex"
+    assert runtime["base_url"] == "https://chatgpt.com/backend-api/codex"
+
+
+# ---------------------------------------------------------------------------
 # build_footer_line — top-level entry point used by gateway/run.py
 # ---------------------------------------------------------------------------
 
@@ -211,6 +322,7 @@ def test_build_footer_empty_when_disabled():
         user_config={},
         platform_key="telegram",
         model="openai/gpt-5.4",
+        provider="openai-codex",
         context_tokens=10, context_length=100,
         cwd="/tmp",
     )
@@ -220,15 +332,16 @@ def test_build_footer_empty_when_disabled():
 def test_build_footer_returns_rendered_when_enabled(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     out = build_footer_line(
-        user_config={"display": {"runtime_footer": {"enabled": True}}},
+        user_config={"display": {"runtime_footer": {"enabled": True, "fields": ["runtime", "context_meter"]}}},
         platform_key="telegram",
         model="openai/gpt-5.4",
+        provider="openai-codex",
         context_tokens=25, context_length=100,
         cwd=str(tmp_path / "proj"),
     )
     (tmp_path / "proj").mkdir(exist_ok=True)
-    assert "gpt-5.4" in out
-    assert "25%" in out
+    assert "gpt-5.4 via openai-codex" in out
+    assert "25% (25/100)" in out
 
 
 def test_build_footer_per_platform_off_suppresses():
@@ -242,6 +355,7 @@ def test_build_footer_per_platform_off_suppresses():
         user_config=user,
         platform_key="slack",
         model="openai/gpt-5.4",
+        provider="openai-codex",
         context_tokens=10, context_length=100,
         cwd="/tmp",
     )
@@ -254,6 +368,7 @@ def test_build_footer_no_data_returns_empty_even_when_enabled():
         user_config={"display": {"runtime_footer": {"enabled": True}}},
         platform_key="telegram",
         model="",
+        provider="",
         context_tokens=0, context_length=None,
         cwd="",
     )

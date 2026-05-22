@@ -8510,6 +8510,101 @@ class AIAgent:
             # Per-attempt diagnostic dict for the retry block to consume.
             _diag = self._stream_diag_init()
             request_client_holder["diag"] = _diag
+            # KIE's Claude endpoint returns a normal JSON Message for non-streaming
+            # requests but does not behave like Anthropic's SSE stream helper; the
+            # SDK can receive HTTP 200 then raise AssertionError while parsing the
+            # stream. Use messages.create() for KIE and let the normal response
+            # pipeline handle the returned Message.
+            try:
+                from agent.anthropic_adapter import _is_kie_claude_endpoint
+                if _is_kie_claude_endpoint(getattr(self, "base_url", None)):
+                    # KIE's response JSON is Anthropic-shaped but not accepted by
+                    # the Anthropic SDK's typed parser in all cases (it can return
+                    # a Message object with None fields). Use a raw HTTP request and
+                    # convert the JSON into the simple attribute objects expected by
+                    # the existing transport normalizer.
+                    import httpx as _httpx
+                    from types import SimpleNamespace as _SimpleNamespace
+
+                    def _to_ns(value):
+                        if isinstance(value, dict):
+                            return _SimpleNamespace(**{k: _to_ns(v) for k, v in value.items()})
+                        if isinstance(value, list):
+                            return [_to_ns(v) for v in value]
+                        return value
+
+                    _url = str(getattr(self, "base_url", "") or "").rstrip("/") + "/v1/messages"
+                    _api_key = (
+                        getattr(self, "_anthropic_api_key", "")
+                        or getattr(self, "api_key", "")
+                        or os.getenv("KIE_API_KEY", "")
+                    )
+                    # For KIE custom providers, prefer the current key_env/.env
+                    # secret over any stale credential-pool copy. The pool can
+                    # retain an older key after rotation, while direct KIE curl
+                    # succeeds with the fresh value from ~/.hermes/.env.
+                    try:
+                        from pathlib import Path as _Path
+                        from hermes_constants import get_hermes_home as _get_hermes_home
+
+                        def _read_env_value(_name: str) -> str:
+                            _val = os.getenv(_name, "").strip()
+                            if _val:
+                                return _val
+                            _env_path = _Path(_get_hermes_home()) / ".env"
+                            if not _env_path.exists():
+                                return ""
+                            for _line in _env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                                _raw = _line.strip()
+                                if not _raw or _raw.startswith("#") or "=" not in _raw:
+                                    continue
+                                _k, _v = _raw.split("=", 1)
+                                if _k.strip() != _name:
+                                    continue
+                                _v = _v.strip()
+                                if len(_v) >= 2 and _v[0] == _v[-1] and _v[0] in {'"', "'"}:
+                                    _v = _v[1:-1]
+                                return _v.strip()
+                            return ""
+
+                        _target_base = str(getattr(self, "base_url", "") or "").rstrip("/")
+                        _target_model = str(getattr(self, "model", "") or "").strip()
+                        for _cp in list(getattr(self, "_custom_providers", []) or []):
+                            if not isinstance(_cp, dict):
+                                continue
+                            _cp_name = str(_cp.get("name", "") or "").strip()
+                            _cp_model = str(_cp.get("model", "") or _cp.get("default_model", "") or "").strip()
+                            _cp_base = str(_cp.get("base_url", "") or _cp.get("api", "") or _cp.get("url", "") or "").rstrip("/")
+                            if _cp_base != _target_base:
+                                continue
+                            if _cp_model and _target_model and _cp_model != _target_model and _cp_name != _target_model:
+                                continue
+                            _key_env_name = str(_cp.get("key_env", "") or "").strip()
+                            if not _key_env_name:
+                                continue
+                            _resolved = _read_env_value(_key_env_name)
+                            if _resolved:
+                                _api_key = _resolved
+                                break
+                    except Exception:
+                        pass
+                    _headers = {
+                        "Authorization": f"Bearer {_api_key}",
+                        "Content-Type": "application/json",
+                        "anthropic-version": "2023-06-01",
+                        "User-Agent": "curl/8.5.0",
+                    }
+                    with _httpx.Client(timeout=900.0, headers=_headers, follow_redirects=True) as _client:
+                        _resp = _client.post(_url, json=api_kwargs)
+                        _resp.raise_for_status()
+                        return _to_ns(_resp.json())
+            except Exception as e:
+                if e.__class__.__name__ != "AssertionError":
+                    raise
+                # If the non-stream path unexpectedly hits the same SDK assertion,
+                # fall through to the regular stream path so existing diagnostics
+                # and retry handling still apply.
+
             # Use the Anthropic SDK's streaming context manager
             with self._anthropic_client.messages.stream(**api_kwargs) as stream:
                 # The Anthropic SDK exposes the raw httpx response on
@@ -16003,6 +16098,7 @@ class AIAgent:
             "completion_tokens": self.session_completion_tokens,
             "total_tokens": self.session_total_tokens,
             "last_prompt_tokens": getattr(self.context_compressor, "last_prompt_tokens", 0) or 0,
+            "context_length": getattr(self.context_compressor, "context_length", 0) or 0,
             "estimated_cost_usd": self.session_estimated_cost_usd,
             "cost_status": self.session_cost_status,
             "cost_source": self.session_cost_source,

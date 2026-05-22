@@ -869,7 +869,7 @@ def test_custom_endpoint_pool_seeds_from_config(tmp_path, monkeypatch):
             {
                 "name": "Together.ai",
                 "base_url": "https://api.together.ai/v1",
-                "api_key": "sk-config-seeded",
+                "api_key": "***",
             }
         ]
     }))
@@ -880,8 +880,55 @@ def test_custom_endpoint_pool_seeds_from_config(tmp_path, monkeypatch):
     assert pool.has_credentials()
     entries = pool.entries()
     assert len(entries) == 1
-    assert entries[0].access_token == "sk-config-seeded"
+    assert entries[0].access_token == "***"
     assert entries[0].source == "config:Together.ai"
+
+
+def test_custom_endpoint_pool_prefers_key_env_over_stale_env_and_stored_entry(tmp_path, monkeypatch):
+    """custom_providers key_env should refresh the pool from ~/.hermes/.env."""
+    hermes_home = tmp_path / "hermes"
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.setenv("KIE_API_KEY", "stale-shell-key")
+    _write_auth_store(
+        tmp_path,
+        {
+            "version": 1,
+            "credential_pool": {
+                "custom:kie": [
+                    {
+                        "id": "cred-1",
+                        "label": "KIE",
+                        "auth_type": "api_key",
+                        "priority": 0,
+                        "source": "config:KIE",
+                        "access_token": "older-pooled-key",
+                        "base_url": "https://api.kie.ai/claude",
+                    }
+                ]
+            },
+        },
+    )
+
+    import yaml
+    hermes_home.mkdir(parents=True, exist_ok=True)
+    (hermes_home / ".env").write_text("KIE_API_KEY=fresh-dotenv-key\n", encoding="utf-8")
+    (hermes_home / "config.yaml").write_text(yaml.dump({
+        "custom_providers": [
+            {
+                "name": "KIE",
+                "base_url": "https://api.kie.ai/claude",
+                "key_env": "KIE_API_KEY",
+            }
+        ]
+    }), encoding="utf-8")
+
+    from agent.credential_pool import load_pool
+
+    pool = load_pool("custom:kie")
+    entries = pool.entries()
+    assert len(entries) == 1
+    assert entries[0].source == "config:KIE"
+    assert entries[0].access_token == "fresh-dotenv-key"
 
 
 def test_custom_endpoint_pool_seeds_from_model_config(tmp_path, monkeypatch):

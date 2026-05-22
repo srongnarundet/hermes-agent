@@ -478,7 +478,25 @@ def _requires_bearer_auth(base_url: str | None) -> bool:
     if not normalized:
         return False
     normalized = normalized.rstrip("/").lower()
-    return normalized.startswith(("https://api.minimax.io/anthropic", "https://api.minimaxi.com/anthropic"))
+    return normalized.startswith((
+        "https://api.minimax.io/anthropic",
+        "https://api.minimaxi.com/anthropic",
+        "https://api.kie.ai/claude",
+    ))
+
+
+def _is_kie_claude_endpoint(base_url: str | None) -> bool:
+    """Return True for KIE's Anthropic-compatible Claude endpoint.
+
+    KIE sits behind Cloudflare and may reject Python/httpx-style default
+    clients with ``error code: 1010`` even when the API key, Bearer auth,
+    endpoint, and model are correct.  A normal curl/browser-like User-Agent
+    is accepted by KIE's documented API endpoint.
+    """
+    normalized = _normalize_base_url_text(base_url)
+    if not normalized:
+        return False
+    return normalized.rstrip("/").lower().startswith("https://api.kie.ai/claude")
 
 
 def _base_url_needs_context_1m_beta(base_url: str | None) -> bool:
@@ -555,7 +573,7 @@ def build_anthropic_client(
 
     normalized_base_url = _normalize_base_url_text(base_url)
     _read_timeout = timeout if (isinstance(timeout, (int, float)) and timeout > 0) else 900.0
-    kwargs = {
+    kwargs: dict[str, Any] = {
         "timeout": Timeout(timeout=float(_read_timeout), connect=10.0),
     }
     if normalized_base_url:
@@ -584,15 +602,23 @@ def build_anthropic_client(
             **( {"anthropic-beta": ",".join(common_betas)} if common_betas else {} )
         }
     elif _requires_bearer_auth(normalized_base_url):
-        # Some Anthropic-compatible providers (e.g. MiniMax) expect the API key in
+        # Some Anthropic-compatible providers (e.g. MiniMax, KIE) expect the API key in
         # Authorization: Bearer *** for regular API keys. Route those endpoints
         # through auth_token so the SDK sends Bearer auth instead of x-api-key.
-        # Check this before OAuth token shape detection because MiniMax secrets do
+        # Check this before OAuth token shape detection because MiniMax/KIE secrets do
         # not use Anthropic's sk-ant-api prefix and would otherwise be misread as
         # Anthropic OAuth/setup tokens.
         kwargs["auth_token"] = api_key
+        default_headers = {}
+        if _is_kie_claude_endpoint(normalized_base_url):
+            # KIE's Cloudflare edge can reject Python/httpx-style clients with
+            # ``error code: 1010``. KIE's documented curl request succeeds from
+            # the same host/key, so use a curl-like UA for this endpoint only.
+            default_headers["User-Agent"] = "curl/8.5.0"
         if common_betas:
-            kwargs["default_headers"] = {"anthropic-beta": ",".join(common_betas)}
+            default_headers["anthropic-beta"] = ",".join(common_betas)
+        if default_headers:
+            kwargs["default_headers"] = default_headers
     elif _is_third_party_anthropic_endpoint(base_url):
         # Third-party proxies (Azure AI Foundry, AWS Bedrock, etc.) use their
         # own API keys with x-api-key auth. Skip OAuth detection — their keys
